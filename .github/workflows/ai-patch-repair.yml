@@ -40,7 +40,7 @@ jobs:
       contents: read
       copilot-requests: write
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -57,7 +57,19 @@ jobs:
             echo "Conflict no longer reproduces; no AI repair is necessary."
             exit 1
           fi
-      - uses: actions/setup-node@v7
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          source = Path('.local/source')
+          plan_file = Path('.local/plan.json')
+          if not source.is_dir() or not plan_file.is_file():
+              raise SystemExit('Preparation failed before upstream worktree creation; aborting AI repair.')
+          plan = json.loads(plan_file.read_text(encoding='utf-8'))
+          if not plan.get('upstream_commit'):
+              raise SystemExit('Plan is missing upstream_commit; aborting AI repair.')
+          PY
+      - uses: actions/setup-node@v7.1.0
         with:
           node-version: '24'
       - uses: actions/setup-go@v6
@@ -65,39 +77,183 @@ jobs:
           go-version: '1.26.x'
       - name: Install Copilot CLI
         run: npm install -g @github/copilot
-      - name: Attempt exactly one Copilot repair
-        timeout-minutes: 15
+      - name: Replay patch stack, repair conflicting patches, and regenerate patch files
+        timeout-minutes: 35
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          cat > .ai-repair-prompt.txt <<'PROMPT'
-          A stable upstream release broke the maintained patch in this repository.
-          Read conflict-context.txt, .local/source, the relevant upstream code, and the original maintained patches.
-          Preserve all custom behavior and upstream improvements; resolve the conflict without dropping features.
-          You are allowed to MODIFY ONLY these tracked patch files: patches/**/*.patch.
-          Do not modify scripts, workflows, source worktrees, test files, or any other tracked files.
-          Do not run commands, commit, push, create PRs, delete files, or request a second AI repair attempt.
-          Produce the smallest patch-file changes that apply cleanly to the latest stable upstream source.
-          CI will independently clean the preparation tree, reapply the patches and run tests.
-          If the intent cannot be preserved reliably, leave the patch unchanged so CI fails safely.
-          PROMPT
-          copilot -p "$(cat .ai-repair-prompt.txt)" --allow-tool=read --allow-tool=write --deny-tool=shell --no-ask-user
-      - name: Verify file scope, reapply patches on clean upstream and run tests
-        env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
+          import json
           import subprocess
-          changed = subprocess.check_output(['git', 'diff', '--name-only', '-z']).decode().split('\0')
-          changed = [path for path in changed if path]
-          if not changed or any(not (path.startswith('patches/') and path.endswith('.patch')) for path in changed):
-              raise SystemExit(f'Unsafe or empty AI change set: {changed!r}')
+          from pathlib import Path
+
+          source = Path('.local/source')
+          plan = json.loads(Path('.local/plan.json').read_text(encoding='utf-8'))
+          upstream_commit = plan['upstream_commit']
+          context_path = Path('conflict-context.txt')
+          patches = sorted(Path('patches').glob('*.patch'))
+
+          def git_src(*args, capture=False):
+              res = subprocess.run(
+                  ['git', '-C', str(source), *args],
+                  check=True,
+                  stdout=subprocess.PIPE if capture else None,
+                  text=capture,
+              )
+              return res.stdout if capture else ''
+
+          def git_src_rc(*args):
+              return subprocess.run(['git', '-C', str(source), *args], capture_output=True, text=True, errors='replace')
+
+          def validate_and_export(patch_file, unmerged):
+              for ext in ('*.rej', '*.orig'):
+                  for artifact in source.rglob(ext):
+                      artifact.unlink()
+              git_src('add', '-A')
+              staged = [
+                  p for p in subprocess.check_output(
+                      ['git', '-C', str(source), 'diff', '--cached', '--name-only', '-z']
+                  ).decode().split('\0') if p
+              ]
+              if not staged:
+                  raise SystemExit(f'No changes staged in .local/source for {patch_file.as_posix()}')
+              forbidden = ('.github', '.local', 'patches', 'scripts')
+              bad = [p for p in staged if any(p == pref or p.startswith(pref + '/') for pref in forbidden)]
+              if bad:
+                  raise SystemExit(f'Forbidden paths modified inside .local/source: {bad!r}')
+              unmerged_set = set(unmerged)
+              for rel in staged:
+                  fp = source / rel
+                  if not fp.is_file():
+                      continue
+                  raw = fp.read_bytes()
+                  if b'\x00' in raw:
+                      continue
+                  for lineno, line in enumerate(raw.decode('utf-8', errors='replace').splitlines(), 1):
+                      stripped = line.rstrip('\r')
+                      if stripped.startswith(('<<<<<<<', '>>>>>>>', '|||||||')) or (rel in unmerged_set and stripped == '======='):
+                          raise SystemExit(f'Leftover conflict marker in .local/source/{rel}:{lineno}')
+              diff_bytes = subprocess.check_output(['git', '-C', str(source), 'diff', '--cached', '--full-index', '--binary'])
+              if not diff_bytes.strip():
+                  raise SystemExit(f'Generated patch {patch_file.as_posix()} is empty')
+              patch_file.write_bytes(diff_bytes)
+
+          repaired_patches = []
+          try:
+              git_src('reset', '--hard', upstream_commit)
+              git_src('clean', '-fd')
+              git_src('config', 'user.name', 'github-actions[bot]')
+              git_src('config', 'user.email', '41898282+github-actions[bot]@users.noreply.github.com')
+
+              for patch in patches:
+                  candidates = [patch, *sorted((Path('patches') / 'compat').glob(patch.stem + '-*.patch'))]
+                  selected = next((p for p in candidates if git_src_rc('apply', '--check', str(p.resolve())).returncode == 0), None)
+                  present = next((p for p in candidates if git_src_rc('apply', '--reverse', '--check', str(p.resolve())).returncode == 0), None)
+                  if selected is not None:
+                      git_src('apply', str(selected.resolve()))
+                      git_src('add', '-A')
+                      git_src('commit', '--allow-empty', '-m', f'base: {selected.name}')
+                      continue
+                  if present is not None:
+                      continue
+
+                  merge = git_src_rc('apply', '--3way', str(patch.resolve()))
+                  if merge.returncode == 0:
+                      git_src('add', '-A')
+                      if repaired_patches:
+                          diff_bytes = subprocess.check_output(['git', '-C', str(source), 'diff', '--cached', '--full-index', '--binary'])
+                          if diff_bytes.strip():
+                              patch.write_bytes(diff_bytes)
+                              repaired_patches.append(patch.as_posix())
+                      git_src('commit', '--allow-empty', '-m', f'base: {patch.name}')
+                      continue
+
+                  notes = [f'Conflicting patch: {patch.as_posix()}']
+                  if merge.stdout or merge.stderr:
+                      notes.append(merge.stdout + merge.stderr)
+                  if not git_src('status', '--porcelain', capture=True).strip():
+                      rej_res = git_src_rc('apply', '--reject', str(patch.resolve()))
+                      if rej_res.stdout or rej_res.stderr:
+                          notes.append('--- --reject fallback ---\n' + rej_res.stdout + rej_res.stderr)
+
+                  unmerged = [
+                      p for p in subprocess.check_output(
+                          ['git', '-C', str(source), 'diff', '--name-only', '--diff-filter=U', '-z']
+                      ).decode().split('\0') if p
+                  ]
+                  rej_files = sorted(source.rglob('*.rej'))
+                  notes.append(f'Unmerged files: {unmerged}')
+                  notes.append(f'Reject files: {[p.relative_to(source).as_posix() for p in rej_files]}')
+                  for rf in rej_files:
+                      rel = rf.relative_to(source).as_posix()
+                      notes.append(f'--- REJECT .local/source/{rel} ---\n' + rf.read_text(encoding='utf-8', errors='replace'))
+
+                  patch_conflict_text = '\n\n'.join(notes) + '\n'
+                  Path('patch-conflict.txt').write_text(patch_conflict_text, encoding='utf-8')
+                  existing_ctx = context_path.read_text(encoding='utf-8', errors='replace').rstrip()
+                  context_path.write_text(
+                      existing_ctx + f'\n\n=== {patch.as_posix()} ===\n' + patch_conflict_text,
+                      encoding='utf-8',
+                  )
+
+                  pre_diff = subprocess.check_output(['git', 'diff', '--binary'])
+                  prompt_lines = [
+                      f'A stable upstream release broke the maintained patch {patch.as_posix()} in this repository.',
+                      f'Read patch-conflict.txt, CUSTOMIZATIONS.md, {patch.as_posix()}, and the relevant upstream code in .local/source.',
+                      'Prior patches in the stack are already committed on HEAD in .local/source; keep your changes scoped to this patch.',
+                      'Preserve all custom behavior and upstream improvements; resolve the conflict without dropping features.',
+                      'Do NOT edit patches/**/*.patch, scripts/, .github/, or any tracked file in the repository root.',
+                      'Instead, edit ONLY the conflicted/related source files directly inside .local/source.',
+                      f'Conflicted/rejected files: {unmerged + [p.relative_to(source).as_posix() for p in rej_files]}',
+                      'Remove all git conflict markers (<<<<<<<, =======, >>>>>>>, |||||||) from every edited file and resolve every rejected hunk.',
+                      'Do NOT modify .github/, .local/, patches/, or scripts/ inside .local/source.',
+                      'Do NOT run commands, commit, push, create PRs, delete source files, or request a second AI repair attempt.',
+                      f'CI will regenerate {patch.as_posix()} from your .local/source edits via git diff before advancing the patch stack.',
+                      'If the intent cannot be preserved reliably, leave the conflicted files unchanged so CI fails safely.',
+                  ]
+                  prompt = '\n'.join(prompt_lines) + '\n'
+                  Path('.ai-repair-prompt.txt').write_text(prompt, encoding='utf-8')
+
+                  subprocess.run(
+                      ['copilot', '-p', prompt, '--allow-tool=read', '--allow-tool=write', '--deny-tool=shell', '--no-ask-user'],
+                      check=True,
+                      timeout=900,
+                  )
+
+                  if subprocess.check_output(['git', 'diff', '--binary']) != pre_diff:
+                      raise SystemExit('AI unexpectedly modified tracked files in the repository root')
+                  if subprocess.check_output(['git', 'diff', '--cached', '--name-only']).strip():
+                      raise SystemExit('Unexpected staged changes in the repository root')
+
+                  validate_and_export(patch, unmerged)
+                  repaired_patches.append(patch.as_posix())
+                  git_src('commit', '-m', f'base: {patch.name}')
+          finally:
+              raw_diff = subprocess.check_output(['git', 'diff', '--binary'])
+              if raw_diff:
+                  Path('repair.patch').write_bytes(raw_diff)
+
+          if not repaired_patches:
+              raise SystemExit('No patch conflict reproduced during replay; aborting AI repair.')
+
+          changed = [p for p in subprocess.check_output(['git', 'diff', '--name-only', '-z']).decode().split('\0') if p]
+          if not changed or any(not (p.startswith('patches/') and p.endswith('.patch')) for p in changed):
+              raise SystemExit(f'Unsafe or empty patch regeneration set: {changed!r}')
           if subprocess.check_output(['git', 'diff', '--cached', '--name-only']).strip():
-              raise SystemExit('Unexpected staged changes from AI')
+              raise SystemExit('Unexpected staged changes in the repository root')
           subprocess.run(['git', 'diff', '--check'], check=True)
-          print('Allowed maintenance patch changes:', changed)
+          if not Path('repair.patch').is_file() or Path('repair.patch').stat().st_size == 0:
+              raise SystemExit('repair.patch was not created or is empty')
+          print('Regenerated maintenance patches:', changed)
           PY
+      - name: Reapply patches on clean upstream and run tests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test -s repair.patch
           git worktree remove --force --force ".local/source" || true
           rm -rf ".local"
           git worktree prune
@@ -105,11 +261,9 @@ jobs:
             set -e
             python3 scripts/window_release.py prepare --verify
             python3 -m unittest discover -s scripts -p 'test_*.py' -v
-            (cd .local/source && go test -tags with_gvisor ./transport/xhttp ./adapter/outbound ./adapter/provider ./component/proxydialer ./config -count=1)
+            (cd .local/source && go test -tags with_gvisor ./transport/xhttp ./adapter/outbound ./adapter ./hub/route ./adapter/provider ./component/proxydialer ./transport/vless/encryption ./config -count=1)
           ) 2>&1 | tee validation.log
-          git diff --binary > repair.patch
-          test -s repair.patch
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7.0.2
         if: always()
         with:
           name: one-shot-ai-repair
@@ -128,11 +282,11 @@ jobs:
       contents: write
       pull-requests: write
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8.0.2
         with:
           name: one-shot-ai-repair
           path: .ai-candidate
@@ -162,4 +316,4 @@ jobs:
           git push origin "HEAD:refs/heads/$REPAIR_BRANCH"
           gh pr create --base "$GITHUB_REF_NAME" --head "$REPAIR_BRANCH" \
             --title "fix: AI-rebase upstream patches (review required)" \
-            --body "One Copilot CLI repair attempt was made after an upstream patch conflict. Only maintained patch files were changed. Fresh upstream patch application and focused checks passed in the repair job. **Review manually before merging.** No automatic merge or release occurs from this job. The original failed run and the 14-day diagnostic artifact remain available."
+            --body "One Copilot CLI repair attempt resolved the conflict directly in the prepared upstream worktree, and CI regenerated the maintained patch file(s) via git diff. Only maintained patch files were changed. Fresh upstream patch application and focused checks passed in the repair job. **Review manually before merging.** No automatic merge or release occurs from this job. The original failed run and the 14-day diagnostic artifact remain available."
